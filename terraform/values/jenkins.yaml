@@ -1,0 +1,81 @@
+# Jenkins Helm Values with JCasC (Jenkins Configuration as Code)
+
+controller:
+  image:
+    tag: "lts-jdk17"
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1536Mi
+
+  # Service type — use ClusterIP and port-forward for learning
+  serviceType: ClusterIP
+
+  # Persistence for Jenkins home
+  persistence:
+    enabled: true
+    size: 20Gi
+
+  # Plugins installed on startup
+  installPlugins:
+    - kubernetes:4246.v5a_12b_1fe120e
+    - workflow-aggregator:600.vb_57cdd26fdd7
+    - git:5.2.2
+    - configuration-as-code:1810.v9b_c30a_249a_4c
+    - pipeline-stage-view:2.34
+    - docker-workflow:572.v950f58993843
+    - credentials-binding:677.vdc9c38cb_254d
+    - aws-credentials:231.v08a_59f17d742
+
+  # JCasC configuration
+  JCasC:
+    configScripts:
+      welcome-message: |
+        jenkins:
+          systemMessage: "Jenkins on EKS — DevOps Lab (Managed by Terraform + JCasC)"
+
+      cloud-config: |
+        jenkins:
+          clouds:
+            - kubernetes:
+                name: "eks"
+                serverUrl: ""
+                namespace: "jenkins"
+                jenkinsUrl: "http://jenkins.jenkins.svc.cluster.local:8080"
+                jenkinsTunnel: "jenkins-agent.jenkins.svc.cluster.local:50000"
+                containerCapStr: "10"
+                maxRequestsPerHostStr: "32"
+                retentionTimeout: 5
+                templates:
+                  - name: "default-agent"
+                    namespace: "jenkins"
+                    label: "jenkins-agent"
+                    nodeUsageMode: NORMAL
+                    containers:
+                      - name: "jnlp"
+                        image: "jenkins/inbound-agent:latest-jdk17"
+                        workingDir: "/home/jenkins/agent"
+                        resourceRequestCpu: "100m"
+                        resourceRequestMemory: "256Mi"
+                        resourceLimitCpu: "500m"
+                        resourceLimitMemory: "512Mi"
+                    yamlMergeStrategy: "override"
+                    yaml: |
+                      spec:
+                        serviceAccountName: jenkins
+
+  # Number of executors on the controller (0 = builds only on agents)
+  numExecutors: 0
+
+# Service account — IRSA annotation is set via Terraform set block
+serviceAccount:
+  create: true
+  name: jenkins
+
+agent:
+  enabled: true
+  defaultsProviderTemplate: "default-agent"

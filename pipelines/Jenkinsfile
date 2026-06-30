@@ -1,0 +1,162 @@
+// Declarative Pipeline — Full CI/CD Example
+//
+// This pipeline:
+// 1. Checks out source code
+// 2. Runs unit tests
+// 3. Builds a Docker image
+// 4. Scans it for vulnerabilities with Trivy
+// 5. Pushes to AWS ECR
+// 6. Updates the GitOps repo (ArgoCD detects and deploys)
+//
+// Runs on a dynamic Kubernetes agent pod (spun up per build, terminated after).
+
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    jenkins/agent-type: docker-build
+spec:
+  serviceAccountName: jenkins
+  containers:
+    - name: docker
+      image: docker:27-dind
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: docker-storage
+          mountPath: /var/lib/docker
+    - name: trivy
+      image: aquasec/trivy:latest
+      command: ["sleep"]
+      args: ["infinity"]
+    - name: aws-cli
+      image: amazon/aws-cli:latest
+      command: ["sleep"]
+      args: ["infinity"]
+    - name: git
+      image: alpine/git:latest
+      command: ["sleep"]
+      args: ["infinity"]
+  volumes:
+    - name: docker-storage
+      emptyDir: {}
+'''
+        }
+    }
+
+    environment {
+        AWS_REGION     = 'ap-south-1'
+        ECR_REPO       = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/devops-lab"
+        IMAGE_TAG      = "${BUILD_NUMBER}"
+        GITOPS_REPO    = 'https://github.com/Lakshya6373/argocd-gitops.git'
+        GITOPS_BRANCH  = 'main'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Unit Test') {
+            steps {
+                container('docker') {
+                    sh '''
+                        cd sample-app
+                        docker build --target test -t test-runner .
+                        docker run --rm test-runner pytest tests/ -v
+                    '''
+                }
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                container('docker') {
+                    sh """
+                        cd sample-app
+                        docker build -t ${ECR_REPO}:${IMAGE_TAG} .
+                        docker tag ${ECR_REPO}:${IMAGE_TAG} ${ECR_REPO}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                container('trivy') {
+                    sh """
+                        trivy image \
+                            --exit-code 0 \
+                            --severity HIGH,CRITICAL \
+                            --format table \
+                            ${ECR_REPO}:${IMAGE_TAG}
+                    """
+                    // Use --exit-code 1 in production to fail the build on vulnerabilities
+                }
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                container('aws-cli') {
+                    sh """
+                        aws ecr get-login-password --region ${AWS_REGION} \
+                            | docker login --username AWS --password-stdin \
+                            ${ECR_REPO}
+                    """
+                }
+                container('docker') {
+                    sh """
+                        docker push ${ECR_REPO}:${IMAGE_TAG}
+                        docker push ${ECR_REPO}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Update GitOps Repo') {
+            steps {
+                container('git') {
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-token',
+                        usernameVariable: 'GIT_USER',
+                        passwordVariable: 'GIT_TOKEN'
+                    )]) {
+                        sh """
+                            git clone https://\${GIT_USER}:\${GIT_TOKEN}@github.com/Lakshya6373/argocd-gitops.git gitops
+                            cd gitops/manifests/sample-app/overlays/dev
+
+                            # Update image tag in kustomization.yaml
+                            sed -i 's/newTag: .*/newTag: \"${IMAGE_TAG}\"/' kustomization.yaml
+
+                            git config user.email "jenkins@devops-lab.local"
+                            git config user.name "Jenkins CI"
+                            git add .
+                            git commit -m "ci: update sample-app-dev image to ${IMAGE_TAG}"
+                            git push origin main
+                        """
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Pipeline completed successfully. Image ${ECR_REPO}:${IMAGE_TAG} pushed."
+            echo "ArgoCD will detect the GitOps repo change and deploy automatically."
+        }
+        failure {
+            echo "Pipeline failed. Check stage logs above."
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
